@@ -326,6 +326,8 @@ function makeEnv({voiceBridge = true, puppets = [], callMembers = [], rooms = ne
 			if (media.noFfmpeg) throw Object.assign(new Error("ffmpeg was not found"), {code: "FFMPEG_NOT_FOUND"})
 			return new Int16Array(48000 * media.decodeSeconds).fill(500)
 		},
+		// Tests that need the grace period set it themselves
+		trackRestartGraceMs: 0,
 	}
 
 	/** Installs the fakes and returns a function that puts the real collaborators back. */
@@ -1249,6 +1251,163 @@ test("voice bridge: a player that goes Idle while its channel is active is start
 		second.emit("stateChange", {status: "playing"}, {status: "idle"})
 		await new Promise(resolve => setTimeout(resolve, 1100))
 		t.equal(env.voiceLib.players.length, 2, "nothing is restarted after teardown")
+	} finally {
+		await bridge.stop()
+		env.restore()
+	}
+})
+
+test("voice bridge: a Matrix human whose membership lapses and comes back is heard again on the same track", async t => {
+	const env = makeEnv()
+	try {
+		await bridge.start()
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, JOIN_CONTENT))
+		bridge.onMatrixCallMemberEvent(callEvent(BOB, JOIN_CONTENT))
+		await bridge._idle()
+		const listener = env.listeners[0]
+		const cb = bridge._channelBridges.get(CHANNEL_KEY)
+		const identity = `${ALICE}:ZDMBVOICE`
+		listener.emit("trackStart", identity, ALICE)
+		await bridge._idle()
+		t.ok(cb.participants.has(identity))
+
+		// Her client loses its connection: the membership is left, but the LiveKit track carries on
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, {}))
+		await bridge._idle()
+		t.notOk(cb.participants.has(identity), "participant ended while out of the call")
+		listener.emit("audio", identity, new Int16Array(960).fill(1000))
+		t.notOk(cb.participants.has(identity), "audio is not bridged while out of the call")
+
+		// The client sends its membership again, without restarting its track
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, JOIN_CONTENT))
+		await bridge._idle()
+		listener.emit("audio", identity, new Int16Array(960).fill(1000))
+		await bridge._idle()
+		const participant = cb.participants.get(identity)
+		t.ok(participant, "participant is bridged again")
+		t.equal(participant.mxid, ALICE)
+	} finally {
+		await bridge.stop()
+		env.restore()
+	}
+})
+
+test("voice bridge: one of a user's devices leaving the call does not take the user out of it", async t => {
+	const callMembers = [{mxid: ALICE, deviceID: "PHONE"}]
+	const env = makeEnv({callMembers})
+	try {
+		await bridge.start()
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, JOIN_CONTENT))
+		await bridge._idle()
+		const cb = bridge._channelBridges.get(CHANNEL_KEY)
+
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, {}))
+		await bridge._idle()
+		t.ok(cb.matrixHumans.has(ALICE), "still in the call on another device")
+		t.ok(cb.active, "media still bridged")
+
+		callMembers.length = 0
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, {}))
+		await bridge._idle()
+		t.notOk(cb.matrixHumans.has(ALICE), "left once no device is in the call")
+		t.notOk(cb.active)
+	} finally {
+		await bridge.stop()
+		env.restore()
+	}
+})
+
+test("voice bridge: a listener that loses its LiveKit connection is replaced", async t => {
+	const env = makeEnv()
+	try {
+		await bridge.start()
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, JOIN_CONTENT))
+		await bridge._idle()
+		const cb = bridge._channelBridges.get(CHANNEL_KEY)
+		const first = env.listeners[0]
+
+		await quietErrors(async () => {
+			first.emit("disconnected", "SIGNAL_CLOSE")
+			await bridge._idle()
+		})
+		t.equal(env.listeners.length, 2, "a new listener is made")
+		t.ok(first.closed, "the lost listener is closed")
+		t.ok(env.listeners[1].connected, "the new listener is connected")
+		t.equal(cb.listener, env.listeners[1])
+		t.ok(cb.active, "the channel stays active")
+		t.equal(env.main.joins.length, 1, "the anchor does not rejoin Discord")
+
+		// Our own close emits "disconnected" too, and must not make another listener
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, {}))
+		await bridge._idle()
+		env.listeners[1].emit("disconnected", "CLIENT_INITIATED")
+		await bridge._idle()
+		t.equal(env.listeners.length, 2, "no listener after teardown")
+	} finally {
+		await bridge.stop()
+		env.restore()
+	}
+})
+
+test("voice bridge: a Matrix track replaced soon after it ends keeps its puppet, without leaving and rejoining Discord", async t => {
+	const puppet = fakeBot(BOT_PUPPET, false)
+	const env = makeEnv({puppets: [puppet]})
+	bridge._deps.trackRestartGraceMs = 1000
+	try {
+		await bridge.start()
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, JOIN_CONTENT))
+		await bridge._idle()
+		const listener = env.listeners[0]
+		const cb = bridge._channelBridges.get(CHANNEL_KEY)
+		const identity = `${ALICE}:ZDMBVOICE`
+		listener.emit("trackStart", identity, ALICE)
+		await bridge._idle()
+		const participant = cb.participants.get(identity)
+		t.equal(puppet.joins.length, 1)
+
+		// Zam republishes its mic: the old track ends and a new one starts
+		listener.emit("trackEnd", identity)
+		await bridge._idle()
+		t.equal(env.pool.released.length, 0, "puppet not released yet")
+		listener.emit("trackStart", identity, ALICE)
+		await bridge._idle()
+		t.equal(cb.participants.get(identity), participant, "same participant")
+		t.equal(puppet.joins.length, 1, "puppet did not rejoin")
+		t.equal(participant.endTimer, null)
+		listener.emit("audio", identity, new Int16Array(960).fill(1000))
+		t.ok(participant.buffer, "audio goes to the same participant")
+
+		await new Promise(resolve => setTimeout(resolve, 1100))
+		await bridge._idle()
+		t.equal(env.pool.released.length, 0, "still not released after the grace period")
+	} finally {
+		await bridge.stop()
+		env.restore()
+	}
+})
+
+test("voice bridge: a Matrix track that is not replaced releases its puppet after the grace period", async t => {
+	const puppet = fakeBot(BOT_PUPPET, false)
+	const env = makeEnv({puppets: [puppet]})
+	bridge._deps.trackRestartGraceMs = 50
+	try {
+		await bridge.start()
+		bridge.onMatrixCallMemberEvent(callEvent(ALICE, JOIN_CONTENT))
+		await bridge._idle()
+		const listener = env.listeners[0]
+		const cb = bridge._channelBridges.get(CHANNEL_KEY)
+		const identity = `${ALICE}:ZDMBVOICE`
+		listener.emit("trackStart", identity, ALICE)
+		await bridge._idle()
+
+		listener.emit("trackEnd", identity)
+		await bridge._idle()
+		t.ok(cb.participants.has(identity), "kept during the grace period")
+		await new Promise(resolve => setTimeout(resolve, 100))
+		await bridge._idle()
+		t.notOk(cb.participants.has(identity), "ended after it")
+		t.equal(env.pool.released.length, 1)
+		t.equal(env.pool.released[0].bot, puppet, "puppet released")
 	} finally {
 		await bridge.stop()
 		env.restore()

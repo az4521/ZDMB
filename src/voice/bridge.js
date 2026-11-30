@@ -145,6 +145,14 @@ const _deps = {
 	discordURLsForMxc: mxc => passthrough.select("file", "discord_url", {mxc_url: mxc}).pluck().all(),
 	/** @type {(buffer: Buffer) => Promise<Int16Array>} */
 	decodeToPcm: buffer => soundboard.decodeToPcm(buffer),
+	/**
+	 * How long a Matrix participant keeps their puppet after their microphone track ends, in case a new track follows.
+	 * Clients replace their track without leaving (Zam republishes its mic to turn on audio redundancy when packets are
+	 * lost, and LiveKit rejoins when the server moves a client to TCP). Releasing the puppet and taking it straight back
+	 * makes it leave and rejoin the Discord channel at once, and Discord's voice state for the leave can reach the new
+	 * connection and break it, so the puppet plays nothing.
+	 */
+	trackRestartGraceMs: 5e3,
 }
 
 /**
@@ -157,6 +165,7 @@ const _deps = {
  * @property {any} bot dedicated puppet, if any
  * @property {PcmPlayback | null} playback the puppet's audio, once it is playing
  * @property {import("./soundboard").SoundClips} clips sounds playing on top of this participant's audio
+ * @property {NodeJS.Timeout | null} endTimer set while their track has ended and they wait for a new one
  */
 
 /**
@@ -178,6 +187,9 @@ let rejectionGuardInstalled = false
 // How often to re-read the Matrix call members of active channels, so that a client that crashed without leaving the call
 // (its membership just expires) doesn't keep the bridge in the Discord voice channel forever
 const MATRIX_SWEEP_MS = 60e3
+
+// How long to wait before trying again to replace a LiveKit listener that lost its connection
+const LISTENER_RETRY_MS = 5e3
 
 /**
  * Re-reads the call members of every channel with Matrix humans and drops the ones whose membership has gone or expired.
@@ -419,6 +431,8 @@ class ChannelBridge {
 		this.onStart = null
 		/** @type {any} the LiveKit listener */
 		this.listener = null
+		/** @type {NodeJS.Timeout | null} retries a lost listener */
+		this.reconnectTimer = null
 		/** @type {import("./soundboard").SoundClips} sounds from senders that have no track of their own, mixed into the anchor's output */
 		this.soundClips = new soundboard.SoundClips()
 		/** @type {Map<string, {lastAt: number, slots: {endsAt: number}[]}>} LiveKit identity to that sender's recent sounds */
@@ -573,35 +587,69 @@ class ChannelBridge {
 			this.anchorPlayback = playPcm(connection, () => this.pullOverflow(), `anchor ${anchor.userID} in ${this.channelID}`, () => this.active && this.connection === connection, queued => this.countOpusQueue(queued))
 			this.active = true
 			this.startStatsTimer()
-
-			const lk = _deps.livekit()
-			const credentials = await _deps.matrixRTC().getLiveKitCredentials(_deps.mxUtils().bot, this.roomID)
-			const listener = new lk.Listener({
-				...credentials,
-				isOurs: (/** @type {string} */ identity) => isOursMxid(lk.mxidFromIdentity(identity)),
-			})
-			this.listener = listener
-			listener.on("trackStart", (/** @type {string} */ identity, /** @type {string} */ mxid) => {
-				if (this.listener === listener) this.onTrackStart(identity, mxid)
-			})
-			listener.on("audio", (/** @type {string} */ identity, /** @type {Int16Array} */ samples) => {
-				if (this.listener === listener) this.onAudio(identity, samples)
-			})
-			listener.on("trackEnd", (/** @type {string} */ identity) => {
-				if (this.listener === listener) this.onTrackEnd(identity)
-			})
-			listener.on("soundboard", (/** @type {string} */ identity, /** @type {{url: string, shortcode: string}} */ sound) => {
-				if (this.listener === listener) this.onSoundboard(identity, sound)
-			})
-			listener.on("disconnected", (/** @type {any} */ reason) => {
-				console.error(`[voice] listener for ${this.roomID} disconnected:`, reason)
-			})
-			await listener.connect()
+			await this.connectListener()
 			return true
 		} catch (e) {
 			console.error(`[voice] could not start bridging channel ${this.channelID}:`, e)
 			await this.teardownMedia()
 			return false
+		}
+	}
+
+	/**
+	 * Connects a LiveKit listener as the bridge bot. If its connection is later lost (LiveKit gave up reconnecting, for
+	 * example after its transport changed), a fresh one is connected in its place while the channel stays active.
+	 * Throws if connecting fails. Only run from the queue.
+	 */
+	async connectListener() {
+		const lk = _deps.livekit()
+		const credentials = await _deps.matrixRTC().getLiveKitCredentials(_deps.mxUtils().bot, this.roomID)
+		const listener = new lk.Listener({
+			...credentials,
+			isOurs: (/** @type {string} */ identity) => isOursMxid(lk.mxidFromIdentity(identity)),
+		})
+		this.listener = listener
+		listener.on("trackStart", (/** @type {string} */ identity, /** @type {string} */ mxid) => {
+			if (this.listener === listener) this.onTrackStart(identity, mxid)
+		})
+		listener.on("audio", (/** @type {string} */ identity, /** @type {Int16Array} */ samples) => {
+			if (this.listener === listener) this.onAudio(identity, samples)
+		})
+		listener.on("trackEnd", (/** @type {string} */ identity) => {
+			if (this.listener === listener) this.onTrackEnd(identity)
+		})
+		listener.on("soundboard", (/** @type {string} */ identity, /** @type {{url: string, shortcode: string}} */ sound) => {
+			if (this.listener === listener) this.onSoundboard(identity, sound)
+		})
+		listener.on("disconnected", (/** @type {any} */ reason) => {
+			if (this.listener !== listener) return // closed by us
+			console.error(`[voice] listener for ${this.roomID} disconnected (${reason}), connecting a new one`)
+			this.listener = null
+			Promise.resolve().then(() => listener.close()).catch(() => {})
+			this.enqueue(() => this.reconnectListener())
+		})
+		await listener.connect()
+	}
+
+	/**
+	 * Replaces a lost listener while the channel is active. Retries after a delay if it can't connect. Only run from the queue.
+	 */
+	async reconnectListener() {
+		if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+		this.reconnectTimer = null
+		if (!this.active || this.listener) return
+		try {
+			await this.connectListener()
+			console.log(`[voice] listener for ${this.roomID} reconnected`)
+		} catch (e) {
+			console.error(`[voice] could not reconnect the listener for ${this.roomID}, trying again in ${LISTENER_RETRY_MS} ms:`, e)
+			const failed = this.listener
+			this.listener = null
+			if (failed) {
+				try { await failed.close() } catch (e) {}
+			}
+			this.reconnectTimer = setTimeout(() => this.enqueue(() => this.reconnectListener()), LISTENER_RETRY_MS)
+			this.reconnectTimer.unref?.()
 		}
 	}
 
@@ -621,6 +669,8 @@ class ChannelBridge {
 		const {anchor, connection, onStart, anchorPlayback, listener} = this
 		this.active = false
 		this.stopStatsTimer()
+		if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+		this.reconnectTimer = null
 		this.anchor = null
 		this.soundClips.clear()
 		this.connection = null
@@ -798,7 +848,16 @@ class ChannelBridge {
 	 * @param {string} mxid
 	 */
 	onTrackStart(identity, mxid) {
-		if (this.participants.has(identity)) return
+		const existing = this.participants.get(identity)
+		if (existing) {
+			if (existing.endTimer) {
+				// A new track replaced the one that ended: keep the same puppet and carry on
+				clearTimeout(existing.endTimer)
+				existing.endTimer = null
+				console.log(`[voice] ${mxid} replaced their microphone track (${identity}) in ${this.channelID}, keeping their puppet`)
+			}
+			return
+		}
 		console.log(`[voice] ${mxid} started a microphone track (${identity}) in ${this.channelID}`)
 		/** @type {Participant} */
 		const participant = {
@@ -810,6 +869,7 @@ class ChannelBridge {
 			bot: null,
 			playback: null,
 			clips: new soundboard.SoundClips(),
+			endTimer: null,
 		}
 		this.participants.set(identity, participant)
 		this.track(this.attachParticipant(participant))
@@ -879,7 +939,18 @@ class ChannelBridge {
 	 */
 	onAudio(identity, samples) {
 		this.stats.matrixAudio++
-		const participant = this.participants.get(identity)
+		let participant = this.participants.get(identity)
+		if (!participant && this.active) {
+			// Their participant was ended when their membership went away, but their track kept going (a client that loses
+			// its connection can have its membership expire and then send it again, without restarting its track).
+			// Once they are back in the call, bridge the track again.
+			const mxid = _deps.livekit().mxidFromIdentity(identity)
+			if (this.matrixHumans.has(mxid)) {
+				console.log(`[voice] ${mxid} is back in the call with a track that kept going (${identity})`)
+				this.onTrackStart(identity, mxid)
+				participant = this.participants.get(identity)
+			}
+		}
 		if (participant) participant.buffer.push(samples)
 	}
 
@@ -889,7 +960,20 @@ class ChannelBridge {
 	onTrackEnd(identity) {
 		const participant = this.participants.get(identity)
 		console.log(`[voice] microphone track of ${identity} ended in ${this.channelID}${participant ? "" : " (not a bridged participant)"}`)
-		if (participant) this.track(this.endParticipant(participant))
+		if (!participant || participant.ended || participant.endTimer) return
+		const grace = _deps.trackRestartGraceMs
+		if (grace <= 0) {
+			this.track(this.endParticipant(participant))
+			return
+		}
+		// Wait a little for a replacement track before giving their puppet back
+		participant.endTimer = setTimeout(() => {
+			participant.endTimer = null
+			if (this.participants.get(identity) !== participant) return
+			console.log(`[voice] no new microphone track from ${identity} within ${grace} ms, so their puppet is released`)
+			this.track(this.endParticipant(participant))
+		}, grace)
+		participant.endTimer.unref?.()
 	}
 
 	/**
@@ -899,6 +983,8 @@ class ChannelBridge {
 	async endParticipant(participant) {
 		if (participant.ended) return
 		participant.ended = true
+		if (participant.endTimer) clearTimeout(participant.endTimer)
+		participant.endTimer = null
 		if (this.participants.get(participant.identity) === participant) this.participants.delete(participant.identity)
 		this.overflow.delete(participant.identity)
 		try { participant.playback?.stop() } catch (e) {}
@@ -1189,7 +1275,18 @@ function handleMatrixCallMember(event) {
 	if (!channelID || !isVoiceChannel(channelID)) return
 	const guildID = _deps.discord().channels.get(channelID).guild_id
 	const inCall = rtc.parseCallMembers([event]).some((/** @type {{mxid: string}} */ m) => m.mxid === sender)
-	getOrCreateBridge(guildID, channelID, roomID).setMatrixHuman(sender, inCall)
+	const bridge = getOrCreateBridge(guildID, channelID, roomID)
+	if (inCall) {
+		bridge.setMatrixHuman(sender, true)
+		return
+	}
+	// Memberships are per device, so one device leaving doesn't mean the user has left: check the rest of the room
+	bridge.track(rtc.getRoomCallMembers(roomID)
+		.then((/** @type {{mxid: string}[]} */ members) => members.some(m => m.mxid === sender), (/** @type {any} */ e) => {
+			console.error(`[voice] could not re-read call members of ${roomID}, so ${sender} is taken to have left:`, e)
+			return false
+		})
+		.then((/** @type {boolean} */ stillIn) => bridge.setMatrixHuman(sender, stillIn)))
 }
 
 /**
