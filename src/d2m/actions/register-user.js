@@ -88,7 +88,17 @@ async function ensureSimJoined(user, roomID) {
 	// Ensure joined
 	const existing = select("sim_member", "mxid", {room_id: roomID, mxid}).pluck().get()
 	if (!existing) {
-		await api.inviteToRoom(roomID, mxid)
+		try {
+			await api.inviteToRoom(roomID, mxid)
+		} catch (e) {
+			// If the bridge banned the sim because they were banned on Discord, they've since been unbanned there, so lift it.
+			// Bans placed by Matrix moderators are left alone.
+			if (!String(e).includes("banned")) throw e
+			const memberEvent = await api.getStateEventOuter(roomID, "m.room.member", mxid).catch(() => null)
+			if (memberEvent?.content.membership !== "ban" || memberEvent.sender !== mxUtils.bot) throw e
+			await api.unbanFromRoom(roomID, mxid, "Unbanned on Discord")
+			await api.inviteToRoom(roomID, mxid)
+		}
 		await api.joinRoom(roomID, mxid)
 		db.prepare("INSERT OR IGNORE INTO sim_member (room_id, mxid) VALUES (?, ?)").run(roomID, mxid)
 	}
@@ -179,6 +189,18 @@ async function memberToStateContent(user, member, guildID) {
 	return content
 }
 
+/** Power level given to sims of members who are timed out on Discord. */
+const TIMED_OUT_POWER = -1
+
+/**
+ * @param {{communication_disabled_until?: string | null} | undefined} member
+ * @param {number} [now]
+ */
+function isTimedOut(member, now = Date.now()) {
+	if (!member?.communication_disabled_until) return false
+	return new Date(member.communication_disabled_until).getTime() > now
+}
+
 /**
  * https://gitdab.com/cadence/out-of-your-element/issues/9
  * @param {DiscordTypes.APIUser} user
@@ -189,6 +211,9 @@ async function memberToStateContent(user, member, guildID) {
  */
 function memberToPowerLevel(user, member, guild, channel) {
 	if (!member) return 0
+
+	/* Timed out on Discord = muted on Matrix. Below every room's events_default, so clients show them as muted. */
+	if (isTimedOut(member)) return TIMED_OUT_POWER
 
 	const permissions = dUtils.getPermissions(guild.id, member.roles, guild.roles, user.id, channel.permission_overwrites)
 	const everyonePermissions = dUtils.getDefaultPermissions(guild, channel.permission_overwrites)
@@ -317,6 +342,28 @@ async function _sendSyncUser(roomID, mxid, content, powerLevel, options) {
 }
 
 /**
+ * Sync a member's profile (name, avatar, role colour, power level) to every bridged room in the guild that their sim is already in.
+ * Used when Discord tells us the member changed, so that Matrix doesn't have to wait for their next message.
+ * Rooms the sim isn't in are not joined.
+ * @param {DiscordTypes.APIUser} user
+ * @param {Omit<DiscordTypes.APIGuildMember, "user">} member
+ * @param {string} guildID
+ */
+async function syncMemberInGuild(user, member, guildID) {
+	/** @type {DiscordTypes.APIGuild | undefined} */ // @ts-ignore
+	const guild = discord.guilds.get(guildID)
+	if (!guild) return
+	const rooms = from("sim").join("sim_member", "mxid").join("channel_room", "room_id")
+		.select("room_id", "channel_id").where({user_id: user.id, guild_id: guildID}).all()
+	for (const {room_id, channel_id} of rooms) {
+		/** @type {DiscordTypes.APIGuildChannel | undefined} */ // @ts-ignore
+		const channel = discord.channels.get(channel_id)
+		if (!channel) continue
+		await syncUser(user, member, channel, guild, room_id)
+	}
+}
+
+/**
  * @param {string} roomID
  */
 async function syncAllUsersInRoom(roomID) {
@@ -353,5 +400,8 @@ module.exports.ensureSimJoined = ensureSimJoined
 module.exports.syncUser = syncUser
 module.exports._sendSyncUser = _sendSyncUser
 module.exports.syncAllUsersInRoom = syncAllUsersInRoom
+module.exports.syncMemberInGuild = syncMemberInGuild
+module.exports.isTimedOut = isTimedOut
+module.exports.TIMED_OUT_POWER = TIMED_OUT_POWER
 module.exports._memberToPowerLevel = memberToPowerLevel
 module.exports.supportsMsc4069 = supportsMsc4069

@@ -113,6 +113,27 @@ async function leaveRoomWithReason(roomID, reason, mxid) {
 }
 
 /**
+ * Ban a user from a room. Works whether or not they are currently in it.
+ * @param {string} roomID
+ * @param {string} mxidToBan
+ * @param {string} [reason]
+ */
+async function banFromRoom(roomID, mxidToBan, reason) {
+	console.log(`[api] ban: ${roomID}: ${mxidToBan}, because ${reason}`)
+	await mreq.mreq("POST", route`/client/v3/rooms/${roomID}/ban`, {user_id: mxidToBan, reason})
+}
+
+/**
+ * @param {string} roomID
+ * @param {string} mxidToUnban
+ * @param {string} [reason]
+ */
+async function unbanFromRoom(roomID, mxidToUnban, reason) {
+	console.log(`[api] unban: ${roomID}: ${mxidToUnban}`)
+	await mreq.mreq("POST", route`/client/v3/rooms/${roomID}/unban`, {user_id: mxidToUnban, reason})
+}
+
+/**
  * @param {string} roomID
  * @param {string} eventID
  * @template T
@@ -670,6 +691,8 @@ module.exports.joinRoom = joinRoom
 module.exports.inviteToRoom = inviteToRoom
 module.exports.leaveRoom = leaveRoom
 module.exports.leaveRoomWithReason = leaveRoomWithReason
+module.exports.banFromRoom = banFromRoom
+module.exports.unbanFromRoom = unbanFromRoom
 module.exports.getEvent = getEvent
 module.exports.getEventForTimestamp = getEventForTimestamp
 module.exports.getEvents = getEvents

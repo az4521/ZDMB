@@ -33,6 +33,8 @@ const retrigger = sync.require("./actions/retrigger")
 const setPresence = sync.require("./actions/set-presence")
 /** @type {import("./actions/remove-member")} */
 const removeMember = sync.require("./actions/remove-member")
+/** @type {import("./actions/register-user")} */
+const registerUser = sync.require("./actions/register-user")
 /** @type {import("./actions/poll-vote")} */
 const vote = sync.require("./actions/poll-vote")
 /** @type {import("../m2d/event-dispatcher")} */
@@ -46,6 +48,10 @@ const voiceState = sync.require("./actions/voice-state")
 
 const {Semaphore} = require("@chriscdn/promise-semaphore")
 const checkMissedPinsSema = sync.remember(() => new Semaphore())
+/** Timers that resync a member when their Discord timeout ends, since Discord doesn't send an event for that. key = `${guildID}/${userID}` */
+const timeoutExpiryTimers = sync.remember(() => new Map())
+/** setTimeout can't wait longer than this. Longer timeouts get picked up by the member's next message instead. */
+const MAX_TIMER_MS = 2**31 - 1
 
 /**
  * Re-sync the soundboard pack from the cached guild's full sound list (kept up to date by discord-packets).
@@ -266,6 +272,32 @@ module.exports = {
 
 		if (data.role.id === data.guild_id) { // @everyone role changed - find a way to do this more efficiently in the future to handle many role updates
 			await createSpace.syncSpaceFully(guild)
+		}
+	},
+
+	/**
+	 * Push nickname, avatar, role colour, power level and timeout changes to Matrix straight away.
+	 * @param {import("./discord-client")} client
+	 * @param {DiscordTypes.GatewayGuildMemberUpdateDispatchData} data
+	 */
+	async GUILD_MEMBER_UPDATE(client, data) {
+		if (data.user.id === client.user.id) return // the bot's own user isn't bridged
+		const key = `${data.guild_id}/${data.user.id}`
+		clearTimeout(timeoutExpiryTimers.get(key))
+		timeoutExpiryTimers.delete(key)
+		// @ts-ignore - joined_at is nullable in the update event, but syncing doesn't use it
+		await registerUser.syncMemberInGuild(data.user, data, data.guild_id)
+
+		if (data.communication_disabled_until && registerUser.isTimedOut(data)) {
+			const delay = new Date(data.communication_disabled_until).getTime() - Date.now() + 1000
+			if (delay > MAX_TIMER_MS) return
+			timeoutExpiryTimers.set(key, setTimeout(async () => {
+				timeoutExpiryTimers.delete(key)
+				try {
+					const member = await client.snow.guild.getGuildMember(data.guild_id, data.user.id)
+					await registerUser.syncMemberInGuild(member.user, member, data.guild_id)
+				} catch (e) {} // they may have left the guild in the meantime
+			}, delay))
 		}
 	},
 

@@ -1,4 +1,4 @@
-const {_memberToStateContent, _memberToPowerLevel, memberToColor} = require("./register-user")
+const {_memberToStateContent, _memberToPowerLevel, memberToColor, isTimedOut, TIMED_OUT_POWER} = require("./register-user")
 const {test} = require("supertape")
 const data = require("../../../test/data")
 const mixin = require("@cloudrac3r/mixin-deep")
@@ -165,4 +165,27 @@ test("member2power: pathfinder use case", async t => {
 		roles: ["1235396773510647810", "1359752622130593802", "1249165855632265267", "1380768596929806356", "1380756348190462015"]
 	}, data.guild.pathfinder, data.channel.character_art)
 	t.equal(power, 50)
+})
+
+test("member2power: timed out moderator is muted", async t => {
+	const power = _memberToPowerLevel(data.user.clyde_ai, {
+		roles: ["682789592390281245"],
+		communication_disabled_until: new Date(Date.now() + 60_000).toISOString()
+	}, data.guild.data_horde, data.channel.general)
+	t.equal(power, TIMED_OUT_POWER)
+})
+
+test("member2power: expired timeout is ignored", async t => {
+	const power = _memberToPowerLevel(data.user.clyde_ai, {
+		roles: ["682789592390281245"],
+		communication_disabled_until: new Date(Date.now() - 60_000).toISOString()
+	}, data.guild.data_horde, data.channel.general)
+	t.equal(power, 50)
+})
+
+test("isTimedOut: compares against the given time", t => {
+	t.equal(isTimedOut(undefined), false)
+	t.equal(isTimedOut({communication_disabled_until: null}), false)
+	t.equal(isTimedOut({communication_disabled_until: "2026-01-01T00:00:00.000Z"}, Date.parse("2025-12-31T00:00:00Z")), true)
+	t.equal(isTimedOut({communication_disabled_until: "2026-01-01T00:00:00.000Z"}, Date.parse("2026-01-02T00:00:00Z")), false)
 })
