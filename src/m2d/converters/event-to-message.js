@@ -189,7 +189,7 @@ turndownService.addRule("emoji", {
 
 	replacement: function (content, node) {
 		const mxcUrl = node.getAttribute("src")
-		const guessedName = node.getAttribute("title").replace(/^:|:$/g, "")
+		const guessedName = node.getAttribute("title")
 		return convertEmoji(mxcUrl, guessedName, true, true)
 	}
 })
@@ -232,6 +232,7 @@ function getCodeContent(preCode) {
  * @returns {string} discord markdown that represents the custom emoji in some form
  */
 function convertEmoji(mxcUrl, nameForGuess, allowSpriteSheetIndicator, allowLink) {
+	nameForGuess = nameForGuess?.replace(/^:|:$/g, "") || null
 	// Get the known emoji from the database.
 	if (mxcUrl) var row = select("emoji", ["emoji_id", "name", "animated"], {mxc_url: mxcUrl}).get()
 	// Now we have to search all servers to see if we're able to send this emoji.
@@ -385,6 +386,8 @@ async function handleRoomOrMessageLinks(input, di) {
 	for (const match of [...input.matchAll(/("?https:\/\/matrix.to\/#\/((?:#|%23|!|%21)[^"/, ?)]+)(?:\/((?:\$|%24)[^"/ ?)]+))?(?:\?[^",:!? )]*?)?)(">|[,<\n )]|$)/g)]) {
 		assert(typeof match.index === "number")
 		let [_, attributeValue, roomID, eventID, endMarker] = match
+		roomID = decodeURIComponent(roomID)
+		eventID = eventID && decodeURIComponent(eventID)
 		let result
 
 		const resultType = endMarker === '">' ? "html" : "plain"
@@ -403,7 +406,6 @@ async function handleRoomOrMessageLinks(input, di) {
 		if (input.slice(match.index + match[0].length + offset).startsWith("In reply to")) continue
 
 		// Resolve room alias to room ID if needed
-		roomID = decodeURIComponent(roomID)
 		if (roomID[0] === "#") {
 			try {
 				roomID = await di.api.getAlias(roomID)
@@ -420,7 +422,7 @@ async function handleRoomOrMessageLinks(input, di) {
 		} else {
 			// Linking to a particular event with a discord.com/channels/guildID/channelID/messageID link
 			// Need to know the guildID and messageID
-			const guildID = discord.channels.get(channelID)?.["guild_id"]
+			const guildID = select("channel_room", "guild_id", {channel_id: channelID}).pluck().get()
 			if (!guildID) continue
 			const messageID = select("event_message", "message_id", {event_id: eventID}).pluck().get()
 			if (messageID) {
@@ -637,6 +639,72 @@ function serialiseReplyContent(doc) {
 }
 
 /**
+ * Replace all matrix: uris in the input string with matrix.to links
+ *
+ * @param {string} input
+ * @returns {string}
+ */
+function convertMatrixUris(input) {
+	return input.replace(/(?<![\/:@?#])\b(matrix:[\w\/=?:\.&%-]+)/gi, (match, uri) => {
+		// technically the url might be html-encoded, but since we're gonna splice the url back together,
+		// and none of the characters that might get html-encoded are actually important to us, it doesn't really matter
+		// (most of the case it's the query string, and we just copy it over anyway)
+		//
+		// try to parse the uri, if we fail just bail
+		let parsed;
+		try {
+			parsed = new URL(uri)
+		} catch {
+			return match
+		}
+		// the spec permits the url to contain an authority segment, even though it is currently unused
+		// in the case where someone does include the authority segment, the pathname will start with a /
+		// otherwise there will be no leading /
+		// if there is a leading /, remove it
+		const path = parsed.pathname.slice(parsed.pathname[0] === "/" ? 1 : 0)
+
+		// the path is expected to contain an even number of segments
+		// if it doesn't, bail
+		const segments = path.split("/")
+		if (segments.length % 2 !== 0) {
+			return match
+		}
+
+		// we can actually convert matrix: uris to matrix.to links in quite a straight forward way:
+		// - take pairs of path segments, the first one is the type, the other is an identifier without the sigil
+		// - map type to an appropriate sigil
+		// - concatenate with the identifier
+		// - and that's your new matrix.to path segment
+		// after transcribing the entire path, add the query at the end of the url
+		const resultSegments = []
+
+		while (segments.length > 0) {
+			const type = segments.shift()
+			const id = segments.shift()
+			let sigil
+
+			if (type === "r" || type === "room") {
+				sigil = "#"
+			} else if (type === "roomid") {
+				sigil = "!"
+			} else if (type === "e" || type === "event") {
+				sigil = "$"
+			} else if (type === "u" || type === "user") {
+				sigil = "@"
+			} else {
+				// unknown type! bail
+				return match
+			}
+
+			resultSegments.push(`${sigil}${id}`)
+		}
+
+		// now splice the path back together, add the query, and we're done!
+		return `https://matrix.to/#/${resultSegments.join("/")}${parsed.search}`
+	})
+}
+
+/**
  * @param {Ty.Event.Outer_M_Room_Message | Ty.Event.Outer_M_Room_Message_File | Ty.Event.Outer_M_Sticker | Ty.Event.Outer_M_Room_Message_Encrypted_File | Ty.Event.Outer_Org_Matrix_Msc3381_Poll_Start | Ty.Event.Outer_Org_Matrix_Msc3381_Poll_End} event
  * @param {DiscordTypes.APIGuild} guild
  * @param {DiscordTypes.APIGuildTextChannel} channel
@@ -803,7 +871,7 @@ async function eventToMessage(event, guild, channel, di) {
 		// Handling replies. We'll look up the data of the replied-to event from the Matrix homeserver.
 		// Note that an <mx-reply> element is not guaranteed because this might be m.new_content.
 		await (async () => {
-			const repliedToEventId = event.content["m.relates_to"]?.["m.in_reply_to"]?.event_id
+			let repliedToEventId = event.content["m.relates_to"]?.["m.in_reply_to"]?.event_id
 			if (!repliedToEventId) return
 			let repliedToEvent
 			try {
@@ -851,12 +919,6 @@ async function eventToMessage(event, guild, channel, di) {
 				return
 			}
 
-			replyLine = await getL1L2ReplyLine()
-			const row = from("event_message").join("message_room", "message_id").join("historical_channel_room", "historical_room_index")
-				.select("reference_channel_id", "message_id").where({event_id: repliedToEventId}).and("ORDER BY part").get()
-			if (row) {
-				replyLine += `https://discord.com/channels/${guild.id}/${row.reference_channel_id}/${row.message_id} `
-			}
 			// If the event has been edited, the homeserver will include the relation in `unsigned`.
 			if (repliedToEvent.unsigned?.["m.relations"]?.["m.replace"]?.content?.["m.new_content"]) {
 				repliedToEvent = repliedToEvent.unsigned["m.relations"]["m.replace"] // Note: this changes which event_id is in repliedToEvent.
@@ -868,15 +930,40 @@ async function eventToMessage(event, guild, channel, di) {
 			let contentPreview
 			if (fileReplyContentAlternative) {
 				contentPreview = " " + fileReplyContentAlternative
-			} else if (repliedToEvent.unsigned?.redacted_because) {
+			}
+			else if (repliedToEvent.unsigned?.redacted_because) {
 				contentPreview = " (in reply to a deleted message)"
-			} else if (typeof originalRepliedToContent !== "string") {
+			}
+			else if (repliedToEvent.type === "m.reaction") {
+				if (repliedToEvent.content?.["m.relates_to"]?.event_id) {
+					// let the reply link be for the reacted-to message
+					repliedToEventId = repliedToEvent.content["m.relates_to"].event_id
+				}
+				contentPreview = "'s reaction"
+				if (mxUtils.parseMxc(repliedToEvent.content?.["m.relates_to"]?.key)) {
+					// reaction is a custom emoji
+					contentPreview += ": " + convertEmoji(repliedToEvent.content["m.relates_to"].key, repliedToEvent.content.shortcode, false, false) || "an unknown emoji"
+				} else {
+					// reaction is a unicode emoji or text
+					const contentPreviewChunks = chunk(repliedToEvent.content["m.relates_to"].key, 50)
+					if (contentPreviewChunks.length) {
+						contentPreview = ": " + contentPreviewChunks[0]
+						if (contentPreviewChunks.length > 1) contentPreview = contentPreview.replace(/[,.']$/, "") + "..."
+					}
+				}
+			}
+			else if (typeof originalRepliedToContent !== "string") {
 				// in reply to a weird metadata event like m.room.name, m.room.member...
 				// I'm not implementing text fallbacks for arbitrary room events. this should cover most cases
 				// this has never ever happened in the wild anyway
 				repliedToEvent.sender = ""
-				contentPreview = " (channel details edited)"
-			} else {
+				if ("state_key" in repliedToEvent) {
+					contentPreview = " (channel details edited)"
+				} else {
+					contentPreview = " (unrepresentable event)"
+				}
+			}
+			else {
 				// Generate a reply preview for a standard message
 				let repliedToContent = repliedToEvent.content.body
 				if (repliedToEvent.content.formatted_body) {
@@ -907,6 +994,14 @@ async function eventToMessage(event, guild, channel, di) {
 					contentPreview = ""
 				}
 			}
+
+			replyLine = await getL1L2ReplyLine()
+			const row = from("event_message").join("message_room", "message_id").join("historical_channel_room", "historical_room_index")
+				.select("reference_channel_id", "message_id").where({event_id: repliedToEventId}).and("ORDER BY part").get()
+			if (row) {
+				replyLine += `https://discord.com/channels/${guild.id}/${row.reference_channel_id}/${row.message_id} `
+			}
+
 			const sender = repliedToEvent.sender
 			const authorMention = getUserOrProxyOwnerMention(sender)
 			if (authorMention) {
@@ -946,6 +1041,9 @@ async function eventToMessage(event, guild, channel, di) {
 				if (event.content.msgtype === "m.emote") {
 					input = `* ${displayName} ${input}`
 				}
+
+				// convert matrix: schema uris to "legacy" matrix.to links (thanks, sable)
+				input = convertMatrixUris(input)
 
 				// Handling mentions of Discord users
 				input = input.replace(/("https:\/\/matrix.to\/#\/((?:@|%40)[^"]+)")/g, (whole, attributeValue, mxid) => {
@@ -1148,6 +1246,7 @@ async function eventToMessage(event, guild, channel, di) {
 					content = `* ${displayName} ${content}`
 				}
 
+				content = convertMatrixUris(content) // convert matrix: schema uris to "legacy" matrix.to links (thanks, sable)
 				content = await handleRoomOrMessageLinks(content, di) // Replace matrix.to links with discord.com equivalents where possible
 
 				let offset = 0

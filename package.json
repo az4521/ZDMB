@@ -1,6 +1,6 @@
 {
   "name": "zdmb",
-  "version": "3.8.1",
+  "version": "3.8.3",
   "description": "Zam Discord-Matrix Bridge: a fork of Out Of Your Element, a bridge between Matrix and Discord",
   "main": "index.js",
   "repository": {
