@@ -98,6 +98,34 @@ function expandGalleriesToLegacyEvents(newFallbackContent, newInnerContent) {
 }
 
 /**
+ * Whether the new content has MSC4095 URL preview data that the event doesn't have yet, e.g. because Discord generated an embed after the message was sent.
+ * Previews that lost data aren't counted, so an embed that later disappears from Discord doesn't make the Matrix event worse.
+ * @param {string} roomID
+ * @param {any} oldEvent the original event, as the server returns it
+ * @param {any} newContent
+ * @param {import("../../matrix/api")} api
+ */
+async function bundledPreviewsGained(roomID, oldEvent, newContent, api) {
+	const newPreviews = newContent["m.url_previews"]
+	if (!Array.isArray(newPreviews) || !Array.isArray(oldEvent.content["m.url_previews"])) return false // bridged without bundled previews, leave it alone
+
+	/** @param {any[]} oldPreviews */
+	const gained = oldPreviews => newPreviews.some(np => {
+		if (Object.keys(np).length <= 1) return false // only matched_url, no data
+		const op = oldPreviews.find(op => op?.["matrix:matched_url"] === np["matrix:matched_url"])
+		return JSON.stringify(op) !== JSON.stringify(np)
+	})
+
+	if (!gained(oldEvent.content["m.url_previews"])) return false
+	// The server gives back the original content, but a previous edit may have already added the previews.
+	// Not every homeserver bundles edits into unsigned, so ask for the latest edit directly. (Relations are returned newest first.)
+	const latest = (await api.getRelations(roomID, oldEvent.event_id, {limit: 1}, "m.replace")).chunk[0]
+	const latestPreviews = latest?.content?.["m.new_content"]?.["m.url_previews"]
+	if (Array.isArray(latestPreviews)) return gained(latestPreviews)
+	return true
+}
+
+/**
  * @param {import("discord-api-types/v10").GatewayMessageCreateDispatchData} message
  * @param {import("discord-api-types/v10").APIGuild} guild
  * @param {import("../../matrix/api")} api simple-as-nails dependency injection for the matrix API
@@ -248,6 +276,8 @@ async function editToChanges(message, guild, api) {
 		eventsToReplace[i].oldMentions = oldEvent.content["m.mentions"]
 		const oldEventBodyWithoutQuotedReply = oldEvent.content.body?.replace(/^(>.*\n)*\n*/sm, "")
 		if (oldEventBodyWithoutQuotedReply !== event.newInnerContent.body) continue // event changed, must replace it
+		// Discord may have generated embeds since, which become bundled URL previews if embed bridging is off.
+		if (await bundledPreviewsGained(roomID, oldEvent, event.newInnerContent, api)) continue // must replace it
 		// A gallery's caption may be unchanged, but its items can't be changed by Discord, so it must have the same items as well to be unchanged.
 		if (eventIsGallery(event) && JSON.stringify(galleryItemURLs(oldEvent.content)) !== JSON.stringify(galleryItemURLs(event.newInnerContent))) continue
 		// Move it from eventsToRedact to unchangedEvents.

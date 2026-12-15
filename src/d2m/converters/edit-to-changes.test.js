@@ -482,7 +482,7 @@ test("edit2changes: don't generate new data in situations where m->d(->m) subtyp
 })
 
 test("edit2changes: message from before galleries existed (text + 2 images) only replaces the text when the text is edited", async t => {
-	const messageID = "1500000000000000001"
+	const messageID = "7770000000000000001"
 	insertEventMessageRows(messageID, [
 		["$legacyTextEvent1", "m.text", 0, 0],
 		["$legacyImageEvent1", "m.image", 1, 1],
@@ -529,7 +529,7 @@ test("edit2changes: message from before galleries existed (text + 2 images) only
 })
 
 test("edit2changes: gallery caption is edited", async t => {
-	const messageID = "1500000000000000002"
+	const messageID = "7770000000000000002"
 	insertEventMessageRows(messageID, [
 		["$galleryEvent1", "dm.filament.gallery", 0, 0]
 	])
@@ -576,7 +576,7 @@ test("edit2changes: gallery caption is edited", async t => {
 })
 
 test("edit2changes: gallery with unchanged caption and items is not replaced", async t => {
-	const messageID = "1500000000000000003"
+	const messageID = "7770000000000000003"
 	insertEventMessageRows(messageID, [
 		["$galleryEvent2", "dm.filament.gallery", 0, 0]
 	])
@@ -599,4 +599,94 @@ test("edit2changes: gallery with unchanged caption and items is not replaced", a
 	t.deepEqual(eventsToReplace, [])
 	t.deepEqual(promotions, [])
 	t.equal(called, 1)
+})
+
+/**
+ * A Discord message update after Discord generated the embed for the link, with embed bridging off.
+ * @param {string} messageID
+ * @param {any} oldContent the original event content
+ * @param {any} [latestEdit] the latest m.replace event, if any
+ */
+async function editWithGeneratedEmbed(messageID, oldContent, latestEdit) {
+	const message = {...data.message_with_embeds.youtube_video, id: messageID, channel_id: "112760669178241024", content: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E"}
+	insertEventMessageRows(messageID, [[`$preview${messageID}`, "m.text", 0, 0]])
+	const previousSetting = db.prepare("SELECT url_preview FROM guild_space WHERE guild_id = ?").pluck().get(data.guild.general.id)
+	db.prepare("UPDATE guild_space SET url_preview = 0 WHERE guild_id = ?").run(data.guild.general.id)
+	const thumbnail = message.embeds[0].thumbnail.proxy_url
+	db.prepare("INSERT OR IGNORE INTO file (discord_url, mxc_url) VALUES (?, ?)").run(thumbnail, "mxc://cadence.moe/shoebillThumbnail")
+	try {
+		return await editToChanges(message, data.guild.general, {
+			async getEvent(roomID, eventID) {
+				return {event_id: eventID, content: oldContent}
+			},
+			async getRelations(roomID, eventID, pagination, relType) {
+				return {chunk: latestEdit ? [latestEdit] : []}
+			}
+		})
+	} finally {
+		db.prepare("UPDATE guild_space SET url_preview = ? WHERE guild_id = ?").run(previousSetting, data.guild.general.id)
+		db.prepare("DELETE FROM file WHERE discord_url = ?").run(thumbnail)
+	}
+}
+
+const bareYoutubePreview = [{"matrix:matched_url": "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E"}]
+
+test("edit2changes: embed generated after sending is added as a bundled url preview", async t => {
+	const {eventsToReplace, eventsToSend, eventsToRedact} = await editWithGeneratedEmbed("4095409540950000001", {
+		body: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E",
+		"m.url_previews": bareYoutubePreview
+	})
+	t.deepEqual(eventsToSend, [])
+	t.deepEqual(eventsToRedact, [])
+	t.equal(eventsToReplace.length, 1)
+	t.deepEqual(eventsToReplace[0].newContent["m.new_content"]["m.url_previews"], [{
+		"matrix:matched_url": "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E",
+		"og:url": "https://www.youtube.com/watch?v=kDMHHw8JqLE",
+		"og:title": data.message_with_embeds.youtube_video.embeds[0].title,
+		"og:description": data.message_with_embeds.youtube_video.embeds[0].description,
+		"og:site_name": "YouTube",
+		"og:image": "mxc://cadence.moe/shoebillThumbnail",
+		"og:image:width": 1280,
+		"og:image:height": 720
+	}])
+})
+
+test("edit2changes: bundled url preview already added by a previous edit is not added again", async t => {
+	const first = await editWithGeneratedEmbed("4095409540950000002", {
+		body: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E",
+		"m.url_previews": bareYoutubePreview
+	})
+	const {eventsToReplace} = await editWithGeneratedEmbed("4095409540950000003", {
+		body: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E",
+		"m.url_previews": bareYoutubePreview
+	}, {content: first.eventsToReplace[0].newContent})
+	t.deepEqual(eventsToReplace, [])
+})
+
+test("edit2changes: bundled url preview is not removed if the embed disappears", async t => {
+	const first = await editWithGeneratedEmbed("4095409540950000004", {
+		body: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E",
+		"m.url_previews": bareYoutubePreview
+	})
+	const message = {...data.message_with_embeds.youtube_video, id: "4095409540950000005", channel_id: "112760669178241024", content: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E", embeds: []}
+	insertEventMessageRows(message.id, [["$preview4095409540950000005", "m.text", 0, 0]])
+	const previousSetting = db.prepare("SELECT url_preview FROM guild_space WHERE guild_id = ?").pluck().get(data.guild.general.id)
+	db.prepare("UPDATE guild_space SET url_preview = 0 WHERE guild_id = ?").run(data.guild.general.id)
+	try {
+		const {eventsToReplace} = await editToChanges(message, data.guild.general, {
+			async getEvent(roomID, eventID) {
+				return {event_id: eventID, content: first.eventsToReplace[0].newContent["m.new_content"]}
+			}
+		})
+		t.deepEqual(eventsToReplace, [])
+	} finally {
+		db.prepare("UPDATE guild_space SET url_preview = ? WHERE guild_id = ?").run(previousSetting, data.guild.general.id)
+	}
+})
+
+test("edit2changes: messages bridged without bundled url previews are not edited to add them", async t => {
+	const {eventsToReplace} = await editWithGeneratedEmbed("4095409540950000006", {
+		body: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E"
+	})
+	t.deepEqual(eventsToReplace, [])
 })

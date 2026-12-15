@@ -433,15 +433,60 @@ test("message2event embeds: if discord creates an embed preview for a discord ch
 	}])
 })
 
-test("message2event embeds: nothing generated if embeds are disabled in settings", async t => {
+test("message2event embeds: embeds become bundled url previews if embeds are disabled in settings", async t => {
 	db.prepare("UPDATE guild_space SET url_preview = 0 WHERE guild_id = ?").run(data.guild.general.id)
+	const thumbnail = data.message_with_embeds.youtube_video.embeds[0].thumbnail.proxy_url
+	db.prepare("INSERT INTO file (discord_url, mxc_url) VALUES (?, ?)").run(thumbnail, "mxc://cadence.moe/shoebillThumbnail")
 	const events = await messageToEvent(data.message_with_embeds.youtube_video, data.guild.general)
+	db.prepare("DELETE FROM file WHERE discord_url = ?").run(thumbnail)
+	const embed = data.message_with_embeds.youtube_video.embeds[0]
 	t.deepEqual(events, [{
 		$type: "m.room.message",
 		msgtype: "m.text",
 		body: "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E\n\n\nJutomi I'm gonna make these sounds in your walls tonight",
 		format: "org.matrix.custom.html",
 		formatted_body: `<a href="https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E">https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E</a><br><br><br>Jutomi I'm gonna make these sounds in your walls tonight`,
-		"m.mentions": {}
+		"m.mentions": {},
+		"m.url_previews": [{
+			"matrix:matched_url": "https://youtu.be/kDMHHw8JqLE?si=NaqNjVTtXugHeG_E",
+			"og:url": "https://www.youtube.com/watch?v=kDMHHw8JqLE",
+			"og:title": embed.title,
+			"og:description": embed.description,
+			"og:site_name": "YouTube",
+			"og:image": "mxc://cadence.moe/shoebillThumbnail",
+			"og:image:width": 1280,
+			"og:image:height": 720
+		}]
 	}])
+})
+
+test("message2event embeds: links without an embed yet are left for the client to preview if embeds are disabled", async t => {
+	const events = await messageToEvent({
+		...data.message_with_embeds.youtube_video,
+		content: "look https://example.com/a, and https://example.org/b!",
+		embeds: []
+	}, data.guild.general)
+	t.deepEqual(events[0]["m.url_previews"], [
+		{"matrix:matched_url": "https://example.com/a"},
+		{"matrix:matched_url": "https://example.org/b"}
+	])
+})
+
+test("message2event embeds: <bracketed> and spoilered links are not previewed if embeds are disabled", async t => {
+	const events = await messageToEvent({
+		...data.message_with_embeds.youtube_video,
+		content: "no <https://example.com/a> no [this](<https://example.com/b>) no ||https://example.com/c|| yes https://example.org/d",
+		embeds: []
+	}, data.guild.general)
+	t.deepEqual(events[0]["m.url_previews"], [
+		{"matrix:matched_url": "https://example.org/d"}
+	])
+})
+
+test("message2event embeds: nothing previewed if the message has embeds suppressed and embeds are disabled", async t => {
+	const events = await messageToEvent({
+		...data.message_with_embeds.youtube_video,
+		flags: 4 // SuppressEmbeds
+	}, data.guild.general)
+	t.deepEqual(events[0]["m.url_previews"], [])
 })

@@ -403,6 +403,83 @@ function mergeTextEvents(newEvents, events, forceSameMsgtype, forceMerge = false
 }
 
 /**
+ * Which URLs in a Discord message's content Discord would preview: not <bracketed>, not spoilered, and not when the message has its embeds suppressed.
+ * @param {DiscordTypes.APIMessage} message
+ * @param {string[]} spoilers raw text of each spoiler in the message
+ * @returns {string[]}
+ */
+function getPreviewableURLs(message, spoilers) {
+	if ((message.flags || 0) & DiscordTypes.MessageFlags.SuppressEmbeds) return []
+	const content = message.content || ""
+	// <https://example.com> and [text](<https://example.com>) stop Discord from embedding the link
+	const suppressed = new Set([...content.matchAll(/<(https?:\/\/[^\s<>]+)>/g)].map(m => m[1]))
+	const urls = new Set()
+	for (const [url] of content.matchAll(/https?:\/\/[^\s<>]*[^\s<>.,:;"'!?)\]]/g)) {
+		if (suppressed.has(url)) continue
+		if (spoilers.some(sp => sp.includes(url))) continue
+		urls.add(url)
+	}
+	return [...urls]
+}
+
+/**
+ * MSC4095: Convert the Discord-generated embed for a link into a bundled URL preview, so Matrix clients can show it without asking their homeserver.
+ * @param {DiscordTypes.APIEmbed | undefined} embed
+ * @param {string} matchedURL the URL as it appears in the event body
+ */
+async function embedToBundledPreview(embed, matchedURL) {
+	/** @type {Record<string, string | number>} */
+	const preview = {"matrix:matched_url": matchedURL}
+	if (!embed) return preview // Discord hasn't generated an embed (yet), so let the client generate the preview itself
+	if (embed.type === "gifv" || embed.provider?.name === "Tenor") return preview // a static thumbnail would be worse than what the client can make of the GIF itself
+
+	if (embed.url) preview["og:url"] = embed.url
+	if (embed.title) preview["og:title"] = embed.title
+	if (embed.description) preview["og:description"] = embed.description
+	if (embed.provider?.name) preview["og:site_name"] = embed.provider.name
+
+	const image = embed.image || embed.thumbnail
+	if (image?.url) {
+		try {
+			preview["og:image"] = await file.uploadDiscordFileToMxc(image.proxy_url || image.url)
+			if (image.width) preview["og:image:width"] = image.width
+			if (image.height) preview["og:image:height"] = image.height
+			if (image.content_type) preview["og:image:type"] = image.content_type
+		} catch (e) {
+			// The image couldn't be fetched, so the preview just won't have one
+		}
+	}
+	return preview
+}
+
+/**
+ * MSC4095: Bundle Discord's embeds for the links in this body as URL previews. Links Discord wouldn't preview are left out, so Matrix clients won't preview them either.
+ * @param {DiscordTypes.APIMessage} message
+ * @param {string} body the event body the previews will go in
+ * @param {string[]} spoilers
+ */
+async function getBundledPreviews(message, body, spoilers) {
+	const urls = getPreviewableURLs(message, spoilers).filter(url => body.includes(url))
+	const embeds = (message.embeds || []).filter(e => e.url && e.type !== "rich" && e.type !== "poll_result")
+
+	/** @type {Map<string, DiscordTypes.APIEmbed>} */
+	const matched = new Map()
+	const normalise = (/** @type {string} */ url) => url.replace(/\/$/, "")
+	for (const url of urls) {
+		const i = embeds.findIndex(e => normalise(e.url || "") === normalise(url))
+		if (i !== -1) matched.set(url, embeds.splice(i, 1)[0])
+	}
+	// Discord often rewrites the embed URL (e.g. youtu.be -> youtube.com/watch), but generates embeds in the order the links appear.
+	// If what's left lines up one-to-one, pair them in order.
+	const unmatched = urls.filter(url => !matched.has(url))
+	if (unmatched.length && unmatched.length === embeds.length) {
+		unmatched.forEach((url, i) => matched.set(url, embeds[i]))
+	}
+
+	return Promise.all(urls.map(url => embedToBundledPreview(matched.get(url), url)))
+}
+
+/**
  * @param {DiscordTypes.APIMessage} message
  * @param {DiscordTypes.APIGuild} guild
  * @param {{includeReplyFallback?: boolean, includeEditFallbackStar?: boolean, alwaysReturnFormattedBody?: boolean, scanTextForMentions?: boolean}} options default values:
@@ -612,6 +689,8 @@ async function messageToEvent(message, guild, options = {}, di) {
 	}
 
 	const spoilers = []
+	/** Events whose m.url_previews were bundled from Discord embeds, which must be kept even when embed bridging is off */
+	const eventsWithBundledPreviews = new Set()
 	/**
 	 * Translate links and emojis and mentions and stuff. Give back the text and HTML so they can be combined into bigger events.
 	 * @param {string} content Partial or complete Discord message content
@@ -707,7 +786,7 @@ async function messageToEvent(message, guild, options = {}, di) {
 	 * @param {string} body matrix event plaintext body
 	 * @param {string} html matrix event HTML body
 	 * @param {string} msgtype matrix event msgtype (maybe m.text or m.notice)
-	 * @param {{urlPreviews?: any}} eventOptions
+	 * @param {{urlPreviews?: any, bundlePreviews?: boolean}} eventOptions bundlePreviews: build MSC4095 previews from Discord's embeds for this message
 	 */
 	async function addTextEvent(body, html, msgtype, eventOptions = {}) {
 		// Star * prefix for fallback edits
@@ -801,7 +880,10 @@ async function messageToEvent(message, guild, options = {}, di) {
 			formatted_body: html,
 		}
 
-		if (!eventOptions.urlPreviews) {
+		if (eventOptions.bundlePreviews) {
+			newTextMessageEvent["m.url_previews"] = await getBundledPreviews(message, body, spoilers)
+			eventsWithBundledPreviews.add(newTextMessageEvent)
+		} else if (!eventOptions.urlPreviews) {
 			newTextMessageEvent["m.url_previews"] = []
 		} else if (Array.isArray(eventOptions.urlPreviews)) {
 			newTextMessageEvent["m.url_previews"] = eventOptions.urlPreviews
@@ -903,7 +985,8 @@ async function messageToEvent(message, guild, options = {}, di) {
 		})
 
 		const {body, html} = await transformContent(content, {isTheMessageContent: true})
-		await addTextEvent(body, html, msgtype)
+		// With embed bridging off, Discord's embeds become Matrix URL previews instead. (Bots' embeds are still bridged as text, see below.)
+		await addTextEvent(body, html, msgtype, {bundlePreviews: !urlPreviewEnabled && !message.author?.bot})
 	}
 
 	// Then scheduled events
@@ -1015,6 +1098,7 @@ async function messageToEvent(message, guild, options = {}, di) {
 			}
 			if (caption["m.url_previews"] !== undefined) {
 				gallery["m.url_previews"] = caption["m.url_previews"]
+				if (eventsWithBundledPreviews.has(caption)) eventsWithBundledPreviews.add(gallery)
 			}
 			events.push(gallery)
 		} else {
@@ -1328,6 +1412,7 @@ async function messageToEvent(message, guild, options = {}, di) {
 	// If d->m URL previews are disabled then use default server side generation instead
 	if (!urlPreviewEnabled) {
 		for (const event of events) {
+			if (eventsWithBundledPreviews.has(event)) continue
 			delete event["m.url_previews"]
 		}
 	}
