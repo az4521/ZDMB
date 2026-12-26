@@ -171,6 +171,7 @@ test("edit2changes: change file type", async t => {
 		format: "org.matrix.custom.html",
 		formatted_body: "📝 Uploaded file: <a href=\"https://bridge.example.org/download/discordcdn/112760669178241024/1141501302497615912/gaze_into_my_dark_mind.txt\">gaze_into_my_dark_mind.txt</a> (20 MB)",
 		"m.mentions": {},
+		"m.url_previews": [{"matrix:matched_url": "https://bridge.example.org/download/discordcdn/112760669178241024/1141501302497615912/gaze_into_my_dark_mind.txt"}],
 		msgtype: "m.text"
 	}])
 	t.deepEqual(eventsToReplace, [])

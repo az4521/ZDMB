@@ -241,6 +241,8 @@ async function attachmentToEvent(mentions, attachment, alwaysLink, di) {
 		return {
 			$type: "m.room.message",
 			"m.mentions": mentions,
+			// list the link explicitly, so it can still be previewed after being merged into a text event that has its own list
+			"m.url_previews": [{"matrix:matched_url": externalURL}],
 			msgtype: "m.text",
 			body: `${emoji} Uploaded file: ${externalURL} (${pb(attachment.size)})`,
 			format: "org.matrix.custom.html",

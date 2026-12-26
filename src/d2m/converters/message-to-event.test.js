@@ -1204,13 +1204,38 @@ test("message2event: very large attachment is linked instead of being uploaded",
 	})
 	t.deepEqual(events, [{
 		$type: "m.room.message",
-		"m.url_previews": [],
+		"m.url_previews": [{"matrix:matched_url": "https://bridge.example.org/download/discordcdn/123/456/789.mega"}],
 		"m.mentions": {},
 		msgtype: "m.text",
 		body: "hey\n📄 Uploaded file: https://bridge.example.org/download/discordcdn/123/456/789.mega (100 MB)",
 		format: "org.matrix.custom.html",
 		formatted_body: 'hey<br>📄 Uploaded file: <a href="https://bridge.example.org/download/discordcdn/123/456/789.mega">hey.jpg</a> (100 MB)'
 	}])
+})
+
+test("message2event: links to oversize videos and images can be previewed, but suppressed links and spoilers still can't", async t => {
+	const attachment = (id, filename, content_type) => ({
+		id, filename, content_type,
+		size: 185e6,
+		url: `https://cdn.discordapp.com/attachments/123/${id}/${filename}`,
+		proxy_url: `https://media.discordapp.net/attachments/123/${id}/${filename}`,
+		width: 1920,
+		height: 1080
+	})
+	const events = await messageToEvent({
+		content: "look <https://example.com/>",
+		attachments: [
+			attachment("456", "video.mp4", "video/mp4"),
+			attachment("457", "photo.jpg", "image/jpeg"),
+			attachment("458", "SPOILER_secret.mp4", "video/mp4")
+		]
+	})
+	t.equal(events.length, 1)
+	t.deepEqual(events[0]["m.url_previews"], [
+		{"matrix:matched_url": "https://bridge.example.org/download/discordcdn/123/456/video.mp4"},
+		{"matrix:matched_url": "https://bridge.example.org/download/discordcdn/123/457/photo.jpg"}
+	])
+	t.ok(events[0]["m.url_previews"].every(p => events[0].body.includes(p["matrix:matched_url"])))
 })
 
 test("message2event: very large png is converted to webp for upload", async t => {
@@ -1370,7 +1395,7 @@ test("message2event: multiple attachments are combined into the same event where
 	})
 	t.deepEqual(events, [{
 		$type: "m.room.message",
-		"m.url_previews": [],
+		"m.url_previews": [{"matrix:matched_url": "https://bridge.example.org/download/discordcdn/123/456/789.mega"}, {"matrix:matched_url": "https://bridge.example.org/download/discordcdn/123/456/789.mega"}],
 		"m.mentions": {},
 		msgtype: "m.text",
 		body: "hey"
@@ -2249,7 +2274,7 @@ test("message2event: forwarded message with unreferenced mention", async t => {
 		body: "[↷ Forwarded message]\n» @unknown-user:\n» 🎞️ Uploaded file: https://bridge.example.org/download/discordcdn/893634327722721290/1463174815119704114/2022-10-18_16-49-46.mp4 (51 MB)",
 		format: "org.matrix.custom.html",
 		formatted_body: "↷ <em>Forwarded message</em><br><blockquote>@unknown-user:<br>🎞️ Uploaded file: <a href=\"https://bridge.example.org/download/discordcdn/893634327722721290/1463174815119704114/2022-10-18_16-49-46.mp4\">2022-10-18_16-49-46.mp4</a> (51 MB)</blockquote>",
-		"m.url_previews": [],
+		"m.url_previews": [{"matrix:matched_url": "https://bridge.example.org/download/discordcdn/893634327722721290/1463174815119704114/2022-10-18_16-49-46.mp4"}],
 		"m.mentions": {}
 	}])
 })
