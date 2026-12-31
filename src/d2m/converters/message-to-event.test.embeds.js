@@ -75,7 +75,7 @@ test("message2event embeds: image embed and attachment", async t => {
 		body: "https://tootsuite.net/Warp-Gate2.gif\ntanget: @ monster spawner",
 		format: "org.matrix.custom.html",
 		formatted_body: '<a href="https://tootsuite.net/Warp-Gate2.gif">https://tootsuite.net/Warp-Gate2.gif</a><br>tanget: @ monster spawner',
-		"m.url_previews": [],
+		"m.url_previews": [{"matrix:matched_url": "https://tootsuite.net/Warp-Gate2.gif"}],
 		"m.mentions": {}
 	}, {
 		$type: "m.room.message",
@@ -512,6 +512,88 @@ test("message2event embeds: nothing previewed if the message has embeds suppress
 	const events = await messageToEvent({
 		...data.message_with_embeds.youtube_video,
 		flags: 4 // SuppressEmbeds
+	}, data.guild.general)
+	t.deepEqual(events[0]["m.url_previews"], [])
+})
+
+const imageLink = "https://cdn.discordapp.com/attachments/123/456/image0.jpg?ex=6b37739e&is=6b36221e&hm=f708&"
+const videoLink = "https://cdn.discordapp.com/attachments/123/457/some_video_n.mp4?ex=6b36aeba&is=6b355d3a&hm=2718&"
+const bridgedImageLink = "https://bridge.example.org/download/discordcdn/123/456/image0.jpg?ex=6b37739e&is=6b36221e&hm=f708&"
+const bridgedVideoLink = "https://bridge.example.org/download/discordcdn/123/457/some_video_n.mp4?ex=6b36aeba&is=6b355d3a&hm=2718&"
+const imageLinkEmbed = {
+	type: "image",
+	url: imageLink,
+	thumbnail: {url: imageLink, proxy_url: "https://media.discordapp.net/attachments/123/456/image0.jpg", width: 640, height: 480, content_type: "image/jpeg"}
+}
+const videoLinkEmbed = {
+	type: "video",
+	url: videoLink,
+	thumbnail: {url: videoLink, proxy_url: "https://media.discordapp.net/attachments/123/457/some_video_n.mp4?format=webp", width: 640, height: 480},
+	video: {url: videoLink, width: 640, height: 480}
+}
+
+test("message2event embeds: discord attachment links are previewed at their bridged url if embeds are disabled", async t => {
+	db.prepare("UPDATE guild_space SET url_preview = 0 WHERE guild_id = ?").run(data.guild.general.id)
+	db.prepare("INSERT INTO file (discord_url, mxc_url) VALUES (?, ?)").run(imageLinkEmbed.thumbnail.proxy_url, "mxc://cadence.moe/linkedImage")
+	const events = await messageToEvent({
+		...data.message_with_embeds.youtube_video,
+		content: `${imageLink}\n${videoLink}`,
+		embeds: [imageLinkEmbed, videoLinkEmbed]
+	}, data.guild.general)
+	db.prepare("DELETE FROM file WHERE discord_url = ?").run(imageLinkEmbed.thumbnail.proxy_url)
+	t.deepEqual(events.map(e => ({body: e.body, previews: e["m.url_previews"]})), [{
+		body: `${bridgedImageLink}\n${bridgedVideoLink}`,
+		previews: [{
+			"matrix:matched_url": bridgedImageLink,
+			"og:url": "https://bridge.example.org/download/discordcdn/123/456/image0.jpg",
+			"og:image": "mxc://cadence.moe/linkedImage",
+			"og:image:width": 640,
+			"og:image:height": 480,
+			"og:image:type": "image/jpeg"
+		}, {
+			"matrix:matched_url": bridgedVideoLink // no thumbnail, so that the client makes a playable video
+		}]
+	}])
+})
+
+test("message2event embeds: discord attachment links without an embed yet are left for the client to preview if embeds are disabled", async t => {
+	const events = await messageToEvent({
+		...data.message_with_embeds.youtube_video,
+		content: imageLink,
+		embeds: []
+	}, data.guild.general)
+	t.deepEqual(events[0]["m.url_previews"], [{"matrix:matched_url": bridgedImageLink}])
+})
+
+test("message2event embeds: <bracketed> and spoilered discord attachment links are not previewed if embeds are disabled", async t => {
+	const events = await messageToEvent({
+		...data.message_with_embeds.youtube_video,
+		content: `<${imageLink}> ||${videoLink}||`,
+		embeds: []
+	}, data.guild.general)
+	t.deepEqual(events[0]["m.url_previews"], [])
+})
+
+test("message2event embeds: direct links to pictures and videos can be previewed if embeds are enabled", async t => {
+	db.prepare("UPDATE guild_space SET url_preview = 1 WHERE guild_id = ?").run(data.guild.general.id)
+	const results = []
+	for (const embeds of [[], [imageLinkEmbed, videoLinkEmbed]]) {
+		const events = await messageToEvent({
+			...data.message_with_embeds.youtube_video,
+			content: `${imageLink} ${videoLink} https://example.com/page`,
+			embeds
+		}, data.guild.general)
+		results.push(events[0]["m.url_previews"])
+	}
+	const expected = [{"matrix:matched_url": bridgedImageLink}, {"matrix:matched_url": bridgedVideoLink}]
+	t.deepEqual(results, [expected, expected])
+})
+
+test("message2event embeds: <bracketed> and spoilered attachment links are not previewed if embeds are enabled", async t => {
+	const events = await messageToEvent({
+		...data.message_with_embeds.youtube_video,
+		content: `<${imageLink}> ||${videoLink}||`,
+		embeds: []
 	}, data.guild.general)
 	t.deepEqual(events[0]["m.url_previews"], [])
 })

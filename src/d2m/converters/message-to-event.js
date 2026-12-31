@@ -416,10 +416,18 @@ function mergeTextEvents(newEvents, events, forceSameMsgtype, forceMerge = false
 }
 
 /**
+ * Translate Discord attachment links into links that go via the bridge, so they last forever.
+ * @param {string} content
+ */
+function transformAttachmentLinks(content) {
+	return content.replace(/https:\/\/(cdn|media)\.discordapp\.(?:com|net)\/attachments\/([0-9]+)\/([0-9]+)\/([-A-Za-z0-9_.,]+)/g, url => dUtils.getPublicUrlForCdn(url))
+}
+
+/**
  * Which URLs in a Discord message's content Discord would preview: not <bracketed>, not spoilered, and not when the message has its embeds suppressed.
  * @param {DiscordTypes.APIMessage} message
- * @param {string[]} spoilers raw text of each spoiler in the message
- * @returns {string[]}
+ * @param {string[]} spoilers raw text of each spoiler in the message, after its attachment links were translated
+ * @returns {string[]} as written on Discord, so attachment links aren't translated
  */
 function getPreviewableURLs(message, spoilers) {
 	if ((message.flags || 0) & DiscordTypes.MessageFlags.SuppressEmbeds) return []
@@ -429,10 +437,29 @@ function getPreviewableURLs(message, spoilers) {
 	const urls = new Set()
 	for (const [url] of content.matchAll(/https?:\/\/[^\s<>]*[^\s<>.,:;"'!?)\]]/g)) {
 		if (suppressed.has(url)) continue
-		if (spoilers.some(sp => sp.includes(url))) continue
+		const bodyURL = transformAttachmentLinks(url)
+		if (spoilers.some(sp => sp.includes(url) || sp.includes(bodyURL))) continue
 		urls.add(url)
 	}
 	return [...urls]
+}
+
+/**
+ * Whether Discord's embed is only the picture or video that the link points to, with no information about a page.
+ * @param {DiscordTypes.APIEmbed} embed
+ */
+function isDirectMediaEmbed(embed) {
+	if (embed.type === "image") return true
+	if (embed.type !== "video" || embed.title || !embed.url || !embed.video?.url) return false
+	return dUtils.getPublicUrlForCdn(embed.video.url) === dUtils.getPublicUrlForCdn(embed.url) // ignores the signature on attachment links
+}
+
+/**
+ * Whether the link is to a picture or video uploaded to Discord. Discord may not have generated its embed yet.
+ * @param {string} url
+ */
+function isAttachmentMediaLink(url) {
+	return /^https:\/\/(?:cdn|media)\.discordapp\.(?:com|net)\/attachments\/[0-9]+\/[0-9]+\/[-A-Za-z0-9_.,]+\.(?:png|jpe?g|gif|webp|avif|mp4|webm|mov)(?:\?|$)/i.test(url)
 }
 
 /**
@@ -445,8 +472,9 @@ async function embedToBundledPreview(embed, matchedURL) {
 	const preview = {"matrix:matched_url": matchedURL}
 	if (!embed) return preview // Discord hasn't generated an embed (yet), so let the client generate the preview itself
 	if (embed.type === "gifv" || embed.provider?.name === "Tenor") return preview // a static thumbnail would be worse than what the client can make of the GIF itself
+	if (embed.type === "video" && isDirectMediaEmbed(embed)) return preview // likewise, a static thumbnail would stop the client from making a playable video
 
-	if (embed.url) preview["og:url"] = embed.url
+	if (embed.url) preview["og:url"] = dUtils.getPublicUrlForCdn(embed.url)
 	if (embed.title) preview["og:title"] = embed.title
 	if (embed.description) preview["og:description"] = embed.description
 	if (embed.provider?.name) preview["og:site_name"] = embed.provider.name
@@ -472,7 +500,8 @@ async function embedToBundledPreview(embed, matchedURL) {
  * @param {string[]} spoilers
  */
 async function getBundledPreviews(message, body, spoilers) {
-	const urls = getPreviewableURLs(message, spoilers).filter(url => body.includes(url))
+	// Attachment links go via the bridge in the body, but Discord's embeds have the original link.
+	const urls = getPreviewableURLs(message, spoilers).filter(url => body.includes(transformAttachmentLinks(url)))
 	const embeds = (message.embeds || []).filter(e => e.url && e.type !== "rich" && e.type !== "poll_result")
 
 	/** @type {Map<string, DiscordTypes.APIEmbed>} */
@@ -489,7 +518,22 @@ async function getBundledPreviews(message, body, spoilers) {
 		unmatched.forEach((url, i) => matched.set(url, embeds[i]))
 	}
 
-	return Promise.all(urls.map(url => embedToBundledPreview(matched.get(url), url)))
+	return Promise.all(urls.map(url => embedToBundledPreview(matched.get(url), transformAttachmentLinks(url))))
+}
+
+/**
+ * MSC4095: When Discord's embeds are bridged as text, direct links to pictures and videos are skipped, so list them for the client to preview.
+ * Other links aren't listed because their embed is bridged.
+ * @param {DiscordTypes.APIMessage} message
+ * @param {string} body the event body the previews will go in
+ * @param {string[]} spoilers
+ */
+function getDirectMediaPreviews(message, body, spoilers) {
+	return getPreviewableURLs(message, spoilers).filter(url => {
+		if (!body.includes(transformAttachmentLinks(url))) return false
+		const embed = message.embeds?.find(e => e.url === url)
+		return embed ? isDirectMediaEmbed(embed) : isAttachmentMediaLink(url)
+	}).map(url => ({"matrix:matched_url": transformAttachmentLinks(url)}))
 }
 
 /**
@@ -695,13 +739,6 @@ async function messageToEvent(message, guild, options = {}, di) {
 		return content
 	}
 
-	/**
-	 * Translate Discord attachment links into links that go via the bridge, so they last forever.
-	 */
-	function transformAttachmentLinks(content) {
-		return content.replace(/https:\/\/(cdn|media)\.discordapp\.(?:com|net)\/attachments\/([0-9]+)\/([0-9]+)\/([-A-Za-z0-9_.,]+)/g, url => dUtils.getPublicUrlForCdn(url))
-	}
-
 	const spoilers = []
 	/** Events whose m.url_previews were bundled from Discord embeds, which must be kept even when embed bridging is off */
 	const eventsWithBundledPreviews = new Set()
@@ -800,7 +837,7 @@ async function messageToEvent(message, guild, options = {}, di) {
 	 * @param {string} body matrix event plaintext body
 	 * @param {string} html matrix event HTML body
 	 * @param {string} msgtype matrix event msgtype (maybe m.text or m.notice)
-	 * @param {{urlPreviews?: any, bundlePreviews?: boolean}} eventOptions bundlePreviews: build MSC4095 previews from Discord's embeds for this message
+	 * @param {{urlPreviews?: any, bundlePreviews?: boolean, mediaPreviews?: boolean}} eventOptions bundlePreviews: build MSC4095 previews from Discord's embeds for this message. mediaPreviews: only list this message's direct links to pictures and videos
 	 */
 	async function addTextEvent(body, html, msgtype, eventOptions = {}) {
 		// Star * prefix for fallback edits
@@ -897,6 +934,8 @@ async function messageToEvent(message, guild, options = {}, di) {
 		if (eventOptions.bundlePreviews) {
 			newTextMessageEvent["m.url_previews"] = await getBundledPreviews(message, body, spoilers)
 			eventsWithBundledPreviews.add(newTextMessageEvent)
+		} else if (eventOptions.mediaPreviews) {
+			newTextMessageEvent["m.url_previews"] = getDirectMediaPreviews(message, body, spoilers)
 		} else if (!eventOptions.urlPreviews) {
 			newTextMessageEvent["m.url_previews"] = []
 		} else if (Array.isArray(eventOptions.urlPreviews)) {
@@ -1000,7 +1039,7 @@ async function messageToEvent(message, guild, options = {}, di) {
 
 		const {body, html} = await transformContent(content, {isTheMessageContent: true})
 		// With embed bridging off, Discord's embeds become Matrix URL previews instead. (Bots' embeds are still bridged as text, see below.)
-		await addTextEvent(body, html, msgtype, {bundlePreviews: !urlPreviewEnabled && !message.author?.bot})
+		await addTextEvent(body, html, msgtype, {bundlePreviews: !urlPreviewEnabled && !message.author?.bot, mediaPreviews: true})
 	}
 
 	// Then scheduled events
